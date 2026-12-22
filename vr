@@ -1,0 +1,288 @@
+#!/usr/bin/env bash
+# vr: Meta Quest toolbox over adb. Run "vr help" or "vr menu".
+# MIT License, see LICENSE.
+
+if [[ -t 1 ]]; then B=$'\e[1m' C=$'\e[36m' G=$'\e[32m' Y=$'\e[33m' R=$'\e[31m' N=$'\e[0m'; else B= C= G= Y= R= N=; fi
+die()   { echo "${R}Error:${N} $*" >&2; exit 1; }
+ok()    { echo "${G}✔${N} $*"; }
+warn()  { echo "${Y}!${N} $*"; }
+head_() { echo; echo "${B}${C}== $* ==${N}"; }
+sh_()   { adb shell "$@" </dev/null | tr -d '\r'; }
+num()   { [[ $1 =~ ^[0-9]{1,9}$ ]] || die "'${1:-nothing}' is not a whole number"; }
+range() { num "$1"; (( 10#$1 >= $2 && 10#$1 <= $3 )) || die "use a number from $2 to $3"; }
+setp()  { sh_ setprop "debug.oculus.$1" "$2" && ok "$1 = $2"; }
+clr()   { sh_ "setprop debug.oculus.$1 ''"; }
+pkgok() { [[ $1 =~ ^[A-Za-z0-9_.]+$ ]] || die "bad package name"; }
+
+PROPS="refreshRate textureWidth textureHeight cpuLevel gpuLevel foveation.level foveation.dynamic
+capture.width capture.height capture.bitrate capture.fps fullRateCapture screenCaptureEye
+headsetOverride captureFovDegrees enableVideoCapture"
+
+check() {
+  command -v adb >/dev/null || die "adb not installed. Run: sudo apt install adb"
+  adb get-state >/dev/null 2>&1 ||
+    die "can't reach the headset. Run 'adb devices': plug it in and tap Allow. If two are listed, unplug the cable."
+}
+
+games() { sh_ pm list packages -3 | sed 's/^package://' | sort; }
+
+current_game() {
+  sh_ dumpsys activity activities | grep -E 'ResumedActivity' |
+    grep -oE '[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+/' | tr -d '/' |
+    grep -vE '^(com\.oculus\.(vrshell|systemux|shellenv|guardian)|com\.android\.)' | head -n1
+}
+
+# Turn "gill" into com.playgilla.gilla.  Empty means the game that's open.
+find_game() {
+  local m
+  if [[ -z $1 ]]; then
+    m=$(current_game); [[ $m ]] || die "no game open. Name one, like: vr play gilla"
+  else
+    pkgok "$1"
+    m=$(games | grep -iF -- "$1")
+    [[ $m ]] || die "no installed game matches '$1' (see: vr games)"
+    [[ $(wc -l <<<"$m") == 1 ]] || die "'$1' matches several:"$'\n'"$m"
+  fi
+  echo "$m"
+}
+
+# Reads "dumpsys usagestats", prints: period package seconds
+usage() {
+  sh_ dumpsys usagestats | awk '
+    /In-memory (daily|weekly|monthly|yearly) stats/ {
+      for (i=1;i<=NF;i++) if ($i ~ /^(daily|weekly|monthly|yearly)$/) period=$i
+    }
+    period && /package=/ && match($0, /totalTime(Used)?="[^"]*"/) {
+      t=substr($0,RSTART,RLENGTH); sub(/^[^"]*"/,"",t); sub(/"$/,"",t)
+      n=split(t,a,":"); s=0; for (i=1;i<=n;i++) s=s*60+a[i]
+      for (i=1;i<=NF;i++) if ($i ~ /^package=/) {
+        p=substr($i,9); if (!seen[period,p]++) print period, p, s
+      }
+    }'
+}
+pretty() { printf '%dh %02dm %02ds' $(($1/3600)) $(($1%3600/60)) $(($1%60)); }
+
+info() {
+  local pkg d period p s
+  pkg=$(find_game "$1") || exit 1
+  d=$(sh_ dumpsys package "$pkg")
+  head_ "$pkg"
+  echo "Version:   $(grep -m1 versionName <<<"$d" | cut -d= -f2)"
+  echo "Installed: $(grep -m1 firstInstallTime <<<"$d" | cut -d= -f2)"
+  echo "Updated:   $(grep -m1 lastUpdateTime <<<"$d" | cut -d= -f2)"
+  head_ "Playtime"
+  usage | while read -r period p s; do
+    [[ $p == "$pkg" ]] && printf '  %-8s %s\n' "$period" "$(pretty "$s")"
+  done
+}
+
+top_() {
+  head_ "Most played (Android's yearly log)"
+  local mine; mine=$(games)
+  usage | awk '$1=="yearly" && $3>0 {print $3, $2}' | sort -rn |
+    while read -r s p; do grep -qxF "$p" <<<"$mine" && echo "$s $p"; done |
+    awk 'NR<=10' | { i=0; while read -r s p; do i=$((i+1)); printf '  %2d. %-13s %s\n' $i "$(pretty "$s")" "$p"; done; }
+}
+
+status() {
+  head_ "Headset"
+  echo "Model:    $(sh_ getprop ro.product.model)"
+  sh_ dumpsys battery | awk '$1=="level:" {print "Battery:  " $2 "%"} $1=="temperature:" {printf "Temp:     %.1f C\n", $2/10}'
+  sh_ df -h /sdcard | awk 'NR==2 {print "Storage:  " $4 " free of " $2}'
+  local hz live
+  hz=$(sh_ getprop debug.oculus.refreshRate)
+  echo "Hz set:   ${hz:-default}"
+  live=$(adb logcat -d -t 2000 -s VrApi </dev/null 2>/dev/null | grep -oE 'FPS=[0-9]+/[0-9]+' | tail -n1)
+  echo "FPS/Hz:   ${live#FPS=}"
+}
+
+settings() {
+  head_ "Changed settings"
+  local p v any=
+  for p in $PROPS; do
+    v=$(sh_ getprop "debug.oculus.$p")
+    [[ $v ]] && { printf '  %-22s %s\n' "$p" "$v"; any=1; }
+  done
+  [[ $any ]] || echo "  none, everything is default"
+}
+
+live() {
+  echo "Live stats while a game runs. Press Ctrl+C to stop."
+  adb logcat -T 1 -s VrApi </dev/null |
+    grep --line-buffered -oE 'FPS=[0-9]+/[0-9]+|Stale=[0-9]+|Temp=[0-9.]+C|GPU%=[0-9.]+|CPU%=[0-9.]+' |
+    while read -r x; do [[ $x == FPS=* ]] && printf '\n'; printf '%s  ' "$x"; done
+}
+
+hz() {
+  range "$1" 60 207
+  case $1 in 72|80|90|120) ;; *) warn "$1 isn't standard and may be ignored (75 was on a 3S; try 76)." ;; esac
+  setp refreshRate "$1"
+  echo "Run 'vr restart' with your game open to apply it."
+}
+
+res() {
+  case $1 in
+    low)    set -- 1344 1408 ;;
+    normal) set -- 1680 1760 ;;
+    high)   set -- 2016 2112 ;;
+  esac
+  range "$1" 512 4096; range "$2" 512 4096
+  setp textureWidth "$1"; setp textureHeight "$2"
+}
+
+fov_level() { range "$1" 0 4; setp foveation.dynamic 0; setp foveation.level "$1"; }
+
+shape() {
+  case $1 in
+    wide)     set -- 1920 1080 ;;
+    vertical) set -- 1080 1920 ;;
+    square)   set -- 1440 1440 ;;
+  esac
+  range "$1" 256 4096; range "$2" 256 4096
+  setp capture.width "$1"; setp capture.height "$2"
+}
+
+rec() {
+  case $1 in
+    start)   setp enableVideoCapture 1; echo "Recording. Stop with: vr rec stop" ;;
+    stop)    setp enableVideoCapture 0; echo "Get it with: vr pull" ;;
+    shape)   shape "$2" "$3" ;;
+    fps)     range "$2" 1 120; setp capture.fps "$2" ;;
+    quality) range "$2" 1 100; setp capture.bitrate $(( 10#$2 * 1000000 )) ;;
+    smooth)  case $2 in on) setp fullRateCapture 1 ;; off) setp fullRateCapture 0 ;; *) die "on or off" ;; esac ;;
+    eye)     case $2 in left) setp screenCaptureEye 0 ;; right) setp screenCaptureEye 1 ;; both) setp screenCaptureEye 2 ;; *) die "left, right or both" ;; esac ;;
+    fov)     range "$2" 60 120; setp headsetOverride 1; setp captureFovDegrees "$2"
+             warn "Unofficial setting: it may do nothing on your software version." ;;
+    *)       die "vr rec start|stop|shape|fps|quality|smooth|eye|fov" ;;
+  esac
+}
+
+shot() {
+  local f="quest-$(date +%Y%m%d-%H%M%S).png"
+  adb exec-out screencap -p </dev/null > "$f" && [[ -s $f ]] && ok "Saved $f" || { rm -f "$f"; die "screenshot failed"; }
+}
+
+timelapse() {
+  local every=${1:-5} count=${2:-12} i dir
+  range "$every" 1 3600; range "$count" 1 1000
+  every=$((10#$every)) count=$((10#$count))
+  dir="timelapse-$(date +%Y%m%d-%H%M%S)"; mkdir -p "$dir" && cd "$dir" || die "can't make folder"
+  echo "$count shots, one every ${every}s, into $dir"
+  for ((i=1; i<=count; i++)); do
+    adb exec-out screencap -p </dev/null > "$(printf 'shot-%04d.png' "$i")" || die "lost the headset"
+    printf '\r%d/%d' "$i" "$count"; (( i < count )) && sleep "$every"
+  done; echo
+}
+
+pull() {
+  local dest=vr-media dir
+  mkdir -p "$dest"
+  for dir in VideoShots Screenshots; do
+    adb pull -a "/sdcard/Oculus/$dir" "$dest/" </dev/null || warn "no $dir folder yet"
+  done
+  ok "Copied into $PWD/$dest"
+}
+
+play() {
+  local p; p=$(find_game "$1") || exit 1
+  sh_ monkey -p "$p" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 ||
+    sh_ monkey -p "$p" -c com.oculus.intent.category.VR 1 >/dev/null 2>&1 || die "couldn't launch $p"
+  ok "Launching $p"
+}
+stop_()   { local p; p=$(find_game "$1") || exit 1; sh_ am force-stop "$p" && ok "Closed $p"; }
+restart() { local p; p=$(find_game "$1") || exit 1; stop_ "$p"; sleep 2; play "$p"; }
+
+preset() {
+  case $1 in
+    boost)   hz 120; res low; fov_level 3; setp cpuLevel 4; setp gpuLevel 4 ;;
+    quality) hz 90; res high; fov_level 1; setp cpuLevel 4; setp gpuLevel 4 ;;
+    battery) hz 72; res low; fov_level 3; setp cpuLevel 2; setp gpuLevel 2 ;;
+    movie)   hz 90; fov_level 0; shape wide; rec fps 60; rec quality 20 ;;
+    *)       die "presets: boost, quality, battery, movie" ;;
+  esac
+}
+
+clear_() { local p; for p in $PROPS; do clr "$p"; done; ok "Settings cleared. Restart your game."; }
+
+wifi() {
+  if [[ $1 == off ]]; then adb usb; ok "Back to cable only"; return; fi
+  local ip; ip=$(sh_ ip -f inet addr show wlan0 | awk '/inet / {sub(/\/.*/,"",$2); print $2; exit}')
+  [[ $ip ]] || die "headset isn't on Wi-Fi"
+  adb tcpip 5555 >/dev/null && sleep 3 && adb connect "$ip:5555"
+  ok "Unplug the cable. Only do this on your own home Wi-Fi; 'vr wifi off' turns it off."
+}
+
+type_() {
+  [[ $* =~ ^[A-Za-z0-9\ @._,-]+$ ]] || die "letters, numbers, spaces and @ . _ , - only"
+  local t="$*"; sh_ input text "${t// /%s}" && ok "Typed"
+}
+
+hud() {
+  local app=com.oculus.ovrmonitormetricsservice action
+  case $1 in on) action=ENABLE_OVERLAY ;; off) action=DISABLE_OVERLAY ;; setup) ;; *) die "vr hud on|off|setup" ;; esac
+  sh_ pm list packages | grep -qx "package:$app" ||
+    die "install 'OVR Metrics Tool' from the store on your headset first"
+  if [[ $1 == setup ]]; then
+    sh_ am start omms://app >/dev/null && ok "Opened OVR Metrics Tool in the headset"
+  else
+    sh_ am broadcast -n "$app/.SettingsBroadcastReceiver" -a "$app.$action" >/dev/null && ok "Overlay $1"
+  fi
+}
+
+help_() {
+  cat <<H
+${B}INFO${N}     vr info [game]   vr top   vr games   vr status   vr live   vr settings
+${B}GAMES${N}    vr play <game>   vr stop [game]   vr restart [game]   vr install file.apk
+${B}OVERLAY${N}  vr hud on|off    live stats in the headset   (vr hud setup)
+${B}SCREEN${N}   vr hz 90         vr res low|normal|high|W H
+         vr fov 0-4       edge blur: 0 is sharpest
+         vr cpu 0-5       vr gpu 0-5
+${B}PRESETS${N}  vr preset boost|quality|battery|movie
+${B}RECORD${N}   vr rec start|stop
+         vr rec shape wide|vertical|square|W H
+         vr rec fps 60    vr rec quality 20   (Mbps)
+         vr rec smooth on|off    vr rec eye left|right|both
+         vr rec fov 100   (unofficial)
+${B}CAPTURE${N}  vr shot          vr timelapse [seconds] [count]   vr pull
+${B}EXTRA${N}    vr wifi [off]    vr type "text"
+${B}UNDO${N}     vr clear         vr reboot
+H
+}
+
+run() {
+  local cmd=$1; shift
+  case $cmd in
+    info) info "$1" ;;     top) top_ ;;            games) games ;;
+    status) status ;;      live) live ;;           settings) settings ;;
+    play) play "$1" ;;     stop) stop_ "$1" ;;     restart) restart "$1" ;;
+    install) [[ -f $1 ]] || die "file not found"; adb install -r "$1" ;;
+    hz) hz "$1" ;;         res) res "$1" "$2" ;;   fov) fov_level "$1" ;;
+    cpu) range "$1" 0 5; setp cpuLevel "$1" ;;     gpu) range "$1" 0 5; setp gpuLevel "$1" ;;
+    hud) hud "$1" ;;
+    preset) preset "$1" ;; rec) rec "$@" ;;
+    shot) shot ;;          timelapse) timelapse "$1" "$2" ;;  pull) pull ;;
+    wifi) wifi "$1" ;;     type) type_ "$@" ;;
+    clear) clear_ ;;       reboot|reset) adb reboot && ok "Rebooting" ;;
+    *) die "unknown command '$cmd' (see: vr help)" ;;
+  esac
+}
+
+menu() {
+  local line
+  help_
+  while read -rp "${C}vr>${N} " -a line; do
+    [[ ${#line[@]} == 0 ]] && continue
+    case ${line[0]} in
+      q|quit|exit) break ;;
+      help) help_ ;;
+      vr) ( run "${line[@]:1}" ) ;;
+      *) ( run "${line[@]}" ) ;;
+    esac
+  done
+}
+
+case ${1:-help} in
+  help) help_ ;;
+  menu) check; menu ;;
+  *)    check; run "$@" ;;
+esac
